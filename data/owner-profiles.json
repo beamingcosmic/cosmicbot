@@ -11,7 +11,7 @@
           "permitted": [],
           "banned": [],
           "bitrate": 64000,
-          "userLimit": 0,
+          "userLimit": 5,
           "nsfw": false,
           "locked": false,
           "region": "automatic"

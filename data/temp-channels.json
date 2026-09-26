@@ -1,11 +1,13 @@
 {
   "1553211363046850662": {
     "ownerId": "436308628929249280",
-    "coOwners": [],
+    "coOwners": [
+      "1334982312202338424"
+    ],
     "permitted": [],
     "banned": [],
     "bitrate": 64000,
-    "userLimit": 0,
+    "userLimit": 5,
     "nsfw": false,
     "locked": false,
     "region": "automatic",
