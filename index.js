@@ -60,8 +60,12 @@ const ownerProfiles = new Map();
 const pendingOwnerProfileLoads = new Map();
 const ownerProfilePanelContexts = new Map();
 const roomCreationLocks = new Set();
+const serverAnalytics = new Map();
 const ROOM_CREATION_COOLDOWN_MS = 30 * 1000;
 const MAX_OWNER_PROFILES = 25;
+const ACTION_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const ACTION_RATE_LIMIT_MAX = 8;
+const actionRateLimitMap = new Map();
 const INTERFACE_CONTROLS = [
   { key: "control-rename", action: "rename", label: "Rename", description: "Change the channel name" },
   { key: "control-size", action: "size", label: "User limit", description: "Set the member limit" },
@@ -78,8 +82,10 @@ const INTERFACE_CONTROLS = [
   { key: "control-status", action: "set-status", label: "Edit channel status", description: "Set or clear the voice channel status" },
   { key: "control-profiles", action: "profiles", label: "Settings profiles", description: "Save or load personal VC settings" },
 ];
-const ACCESS_ROLE_KEYS = ["setup", "panel", ...INTERFACE_CONTROLS.map((control) => control.key)];
+const ADMIN_ROLE_KEY = "admin";
+const ACCESS_ROLE_KEYS = [ADMIN_ROLE_KEY, "setup", "panel", ...INTERFACE_CONTROLS.map((control) => control.key)];
 const ACCESS_TARGETS = [
+  { key: ADMIN_ROLE_KEY, label: "Admin access", description: "Role(s) allowed to manage bot settings" },
   { key: "setup", label: "/vchub setup", description: "Set the join-to-create hub" },
   { key: "panel", label: "/vchub panel", description: "Post a control menu in a temp VC chat" },
   ...INTERFACE_CONTROLS.map((control) => ({
@@ -478,6 +484,84 @@ function setConfiguredAccessRoles(guildId, target, roleIds) {
   return saveCommandRoles();
 }
 
+function hasConfiguredAdminRole(guild, member) {
+  if (!guild || !member) return false;
+  if (guild.ownerId === member.id) return true;
+
+  const adminRoleIds = getConfiguredAccessRoles(guild, ADMIN_ROLE_KEY);
+  if (!adminRoleIds.length) {
+    return member?.permissions?.has(PermissionsBitField.Flags.ManageGuild) ?? false;
+  }
+
+  const memberRoleIds = member?.roles?.cache
+    ? [...member.roles.cache.keys()]
+    : Array.isArray(member?.roles) ? member.roles : [];
+  return adminRoleIds.some((roleId) => memberRoleIds.includes(roleId));
+}
+
+function getServerAnalytics(guildId) {
+  const analytics = serverAnalytics.get(guildId) || {
+    roomsCreated: 0,
+    roomsDeleted: 0,
+    membersPermitted: 0,
+    membersBanned: 0,
+    moderationEvents: 0,
+    lastUpdatedAt: Date.now(),
+  };
+  if (analytics.lastUpdatedAt === undefined) analytics.lastUpdatedAt = Date.now();
+  serverAnalytics.set(guildId, analytics);
+  return analytics;
+}
+
+function recordServerAnalytics(guildId, key) {
+  const stats = getServerAnalytics(guildId);
+  if (key === "room-created") stats.roomsCreated += 1;
+  if (key === "room-deleted") stats.roomsDeleted += 1;
+  if (key === "member-permitted") stats.membersPermitted += 1;
+  if (key === "member-banned") stats.membersBanned += 1;
+  if (key === "moderation-event") stats.moderationEvents += 1;
+  stats.lastUpdatedAt = Date.now();
+  serverAnalytics.set(guildId, stats);
+}
+
+function buildServerAnalyticsSummary(guild) {
+  const stats = getServerAnalytics(guild.id);
+  const activeRooms = [...tempChannels.values()].filter((config) => config.ownerId).length;
+  const warningFlags = [];
+  if (stats.roomsDeleted > stats.roomsCreated) warningFlags.push("Room deletions are outpacing creation.");
+  if (stats.membersBanned > stats.membersPermitted + 5) warningFlags.push("Ban activity is unusually elevated.");
+  if (activeRooms > 20) warningFlags.push("High temporary VC usage detected.");
+
+  return [
+    "## Server activity overview",
+    `**Active temp VC rooms:** ${activeRooms}`,
+    `**Rooms created:** ${stats.roomsCreated}`,
+    `**Rooms cleaned up / deleted:** ${stats.roomsDeleted}`,
+    `**Members permitted:** ${stats.membersPermitted}`,
+    `**Members banned:** ${stats.membersBanned}`,
+    `**Moderation events logged:** ${stats.moderationEvents}`,
+    ...(warningFlags.length ? [`**Warnings:** ${warningFlags.join(" ")}`] : ["**Warnings:** None detected."]),
+  ].join("\n");
+}
+
+function enforceRateLimit(interaction, actionKey, maxActions = ACTION_RATE_LIMIT_MAX, windowMs = ACTION_RATE_LIMIT_WINDOW_MS) {
+  const guildId = interaction.guildId || "dm";
+  const userId = interaction.user?.id || interaction.member?.id || "unknown";
+  const rateKey = `${guildId}:${userId}:${actionKey}`;
+  const timestamps = actionRateLimitMap.get(rateKey) || [];
+  const now = Date.now();
+  const recent = timestamps.filter((timestamp) => now - timestamp < windowMs);
+  recent.push(now);
+
+  if (recent.length > maxActions) {
+    actionRateLimitMap.set(rateKey, recent);
+    return false;
+  }
+
+  actionRateLimitMap.set(rateKey, recent);
+  return true;
+}
+
 async function buildSetupDiagnostics(guild) {
   const checks = [];
   const addCheck = (ok, label, detail) => checks.push({ ok, label, detail });
@@ -569,6 +653,8 @@ async function buildSetupDiagnostics(guild) {
     "## Setup diagnostics",
     `**${summary}**`,
     ...checks.map((check) => `${check.ok === false ? "❌" : check.ok === true ? "✅" : "ℹ️"} **${check.label}:** ${check.detail}`),
+    "",
+    buildServerAnalyticsSummary(guild),
   ].join("\n");
 }
 
@@ -710,11 +796,14 @@ function commandAccessPanel(guild, target, notice = "", page = 0) {
   return {
     content: [
       ...(notice ? [notice] : []),
+      "## CosmicBot admin",
       `**Role access for ${targetInfo?.label ?? "this feature"}**`,
       `Selected roles: ${roleSummary}`,
       `${targetDescription} ${roleRange} Use the role dropdown pages to reach every server role. Setup still requires Manage Channels.`,
       `**Moderation log channel:** ${moderationChannelSummary}`,
       "Select a text channel below; the bot needs View Audit Log, View Channel, and Send Messages.",
+      "",
+      buildServerAnalyticsSummary(guild),
     ].join("\n"),
     allowedMentions: { parse: [] },
     components: [
@@ -1057,6 +1146,19 @@ async function reapplySavedTempChannelBans() {
   }
 }
 
+async function restoreSavedTempChannelPermissions() {
+  for (const [channelId, config] of tempChannels) {
+    const channel = await client.channels.fetch(channelId).catch(() => null);
+    if (!channel || channel.type !== ChannelType.GuildVoice) continue;
+    await syncChannelPermissions(channel, config);
+    if (config.status) {
+      await client.rest.put(Routes.channelVoiceStatus(channel.id), {
+        body: { status: config.status },
+      }).catch(() => {});
+    }
+  }
+}
+
 async function seedOwnerProfilesFromActiveChannels() {
   let profilesChanged = false;
   let channelsChanged = false;
@@ -1267,9 +1369,11 @@ async function applyTempChannelMemberAction(interaction, action, targetId) {
   if (action === "permit") {
     config.banned.delete(targetId);
     config.permitted.add(targetId);
+    recordServerAnalytics(interaction.guild.id, "member-permitted");
   } else {
     config.permitted.delete(targetId);
     config.banned.add(targetId);
+    recordServerAnalytics(interaction.guild.id, "member-banned");
     if (targetMember.voice.channelId === channel.id) {
       await targetMember.voice.disconnect().catch(() => {});
     }
@@ -1290,6 +1394,7 @@ client.once("clientReady", async () => {
   await seedOwnerProfilesFromActiveChannels();
   await cleanupStaleTempChannels();
   console.log("Checked for and cleaned up any stale temp channels from before startup.");
+  await restoreSavedTempChannelPermissions();
   await reapplySavedTempChannelBans();
   setInterval(cleanupStaleTempChannels, 5 * 60 * 1000);
 });
@@ -1338,12 +1443,45 @@ client.on("guildMemberAdd", async (member) => {
 
 client.on("interactionCreate", async (interaction) => {
   try {
-    if (interaction.isChatInputCommand() && interaction.commandName === "vchub") {
+    if (interaction.isChatInputCommand() && interaction.commandName === "vc") {
       const sub = interaction.options.getSubcommand();
+      if (!enforceRateLimit(interaction, `command:${sub}`, 6)) {
+        await safeReply(interaction, {
+          content: "You’re sending actions too quickly. Please wait a moment before trying again.",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      if (sub === "admin-role") {
+        const isGuildOwner = interaction.guild.ownerId === interaction.user.id;
+        if (!isGuildOwner && !interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
+          await safeReply(interaction, { content: "You need Manage Server to configure the admin role.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const role = interaction.options.getRole("role");
+        if (!role) {
+          const saved = setConfiguredAccessRoles(interaction.guild.id, ADMIN_ROLE_KEY, []);
+          await safeReply(interaction, {
+            content: saved ? "The admin role has been cleared. Server admin permission will be required again." : "Could not clear the admin role from disk.",
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+
+        const saved = setConfiguredAccessRoles(interaction.guild.id, ADMIN_ROLE_KEY, [role.id]);
+        await safeReply(interaction, {
+          content: saved ? `The admin role is now set to ${role}. Members with this role can manage CosmicBot settings.` : "Could not save the admin role to disk.",
+          flags: MessageFlags.Ephemeral,
+          allowedMentions: { parse: [] },
+        });
+        return;
+      }
 
       if (sub === "admin") {
-        if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
-          await safeReply(interaction, { content: "You need Manage Server to configure access roles.", flags: MessageFlags.Ephemeral });
+        if (!hasConfiguredAdminRole(interaction.guild, interaction.member)) {
+          await safeReply(interaction, { content: "You need the configured admin role or Manage Server to configure access roles.", flags: MessageFlags.Ephemeral });
           return;
         }
         await safeReply(interaction, { ...commandAccessPanel(interaction.guild, "setup"), flags: MessageFlags.Ephemeral });
@@ -1351,8 +1489,8 @@ client.on("interactionCreate", async (interaction) => {
       }
 
       if (sub === "diagnostics") {
-        if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
-          await safeReply(interaction, { content: "You need Manage Server to run setup diagnostics.", flags: MessageFlags.Ephemeral });
+        if (!hasConfiguredAdminRole(interaction.guild, interaction.member)) {
+          await safeReply(interaction, { content: "You need the configured admin role or Manage Server to run setup diagnostics.", flags: MessageFlags.Ephemeral });
           return;
         }
         await safeReply(interaction, {
@@ -1405,11 +1543,102 @@ client.on("interactionCreate", async (interaction) => {
         });
         return;
       }
+
+      if (sub === "lock") {
+        const channel = interaction.member.voice?.channel;
+        if (!channel || !tempChannels.has(channel.id)) {
+          await safeReply(interaction, { content: "You need to be in your custom voice channel first.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+        if (!canManageControl(interaction, "control-lock", channel)) {
+          await safeReply(interaction, { content: "You must own or co-own this channel.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const stateInput = interaction.options.getString("state") || "toggle";
+        const config = tempChannels.get(channel.id);
+        const nextState = stateInput === "on" ? true : stateInput === "off" ? false : !config.locked;
+        config.locked = nextState;
+        await syncChannelPermissions(channel, config);
+        persistTempChannel(channel, config);
+        await logTempChannelAction(interaction.guild, "Channel lock changed", interaction.user.id, channel, [`Locked: ${config.locked ? "Yes" : "No"}`]);
+        await safeReply(interaction, { content: config.locked ? "Channel is now **locked**." : "Channel is now **unlocked**.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      if (sub === "size") {
+        const channel = interaction.member.voice?.channel;
+        if (!channel || !tempChannels.has(channel.id)) {
+          await safeReply(interaction, { content: "You need to be in your custom voice channel first.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+        if (!canManageControl(interaction, "control-size", channel)) {
+          await safeReply(interaction, { content: "You must own or co-own this channel.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const value = Math.max(0, Math.min(99, interaction.options.getInteger("limit", true)));
+        const config = tempChannels.get(channel.id);
+        config.userLimit = value;
+        await channel.setUserLimit(value).catch(() => {});
+        persistTempChannel(channel, config);
+        await logTempChannelAction(interaction.guild, "Channel size changed", interaction.user.id, channel, [`User limit: ${value || "unlimited"}`]);
+        await safeReply(interaction, { content: `Channel size set to **${value || "unlimited"}**.`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      if (sub === "permit" || sub === "ban") {
+        const user = interaction.options.getUser("user", true);
+        await applyTempChannelMemberAction(interaction, sub, user.id);
+        return;
+      }
+
+      if (sub === "claim") {
+        const channel = interaction.member.voice?.channel;
+        if (!channel || !tempChannels.has(channel.id)) {
+          await safeReply(interaction, { content: "You need to be in your custom voice channel first.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const config = tempChannels.get(channel.id);
+        const ownerId = config.ownerId;
+        if (!ownerId || ownerId === interaction.user.id) {
+          await safeReply(interaction, { content: "You already own this channel or it is not abandoned.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const ownerMember = channel.guild.members.cache.get(ownerId)
+          ?? await channel.guild.members.fetch(ownerId).catch(() => null);
+        if (ownerMember && channel.members.has(ownerId)) {
+          await safeReply(interaction, { content: "This channel still has its owner in it. You cannot claim it while they are present.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        if (!canUseControl(interaction, "control-claim")) {
+          await safeReply(interaction, { content: roleAccessDeniedMessage(interaction.guild, "control-claim"), flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        config.ownerId = interaction.user.id;
+        config.coOwners.delete(interaction.user.id);
+        config.profileOwnerId = interaction.user.id;
+        config.profileName = null;
+        await syncTempChannelSettings(channel, config, `${interaction.user.displayName}'s VC`);
+        await syncChannelPermissions(channel, config);
+        persistTempChannel(channel, config);
+        await logTempChannelAction(interaction.guild, "Voice channel claimed", interaction.user.id, channel, [`Previous owner: <@${ownerId}> (${ownerId})`]);
+        await safeReply(interaction, { content: `You have claimed **${channel.name}**.`, flags: MessageFlags.Ephemeral });
+        return;
+      }
     }
 
     if (interaction.isStringSelectMenu() && interaction.customId === "vchub:admin:target") {
-      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
-        await safeReply(interaction, { content: "You need Manage Server to configure access roles.", flags: MessageFlags.Ephemeral });
+      if (!enforceRateLimit(interaction, "admin:target", 5)) {
+        await safeReply(interaction, { content: "Too many admin actions. Please wait a moment and try again.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (!hasConfiguredAdminRole(interaction.guild, interaction.member)) {
+        await safeReply(interaction, { content: "You need the configured admin role or Manage Server to configure access roles.", flags: MessageFlags.Ephemeral });
         return;
       }
       const target = interaction.values[0];
@@ -1422,8 +1651,12 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     if (interaction.isStringSelectMenu() && interaction.customId.startsWith("vchub:admin:roles:")) {
-      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
-        await safeReply(interaction, { content: "You need Manage Server to configure access roles.", flags: MessageFlags.Ephemeral });
+      if (!enforceRateLimit(interaction, "admin:role-config", 5)) {
+        await safeReply(interaction, { content: "Too many admin actions. Please wait a moment and try again.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (!hasConfiguredAdminRole(interaction.guild, interaction.member)) {
+        await safeReply(interaction, { content: "You need the configured admin role or Manage Server to configure access roles.", flags: MessageFlags.Ephemeral });
         return;
       }
       const [target, pageText] = interaction.customId.slice("vchub:admin:roles:".length).split(":");
@@ -1450,8 +1683,12 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     if (interaction.isButton() && interaction.customId.startsWith("vchub:admin:page:")) {
-      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
-        await safeReply(interaction, { content: "You need Manage Server to configure access roles.", flags: MessageFlags.Ephemeral });
+      if (!enforceRateLimit(interaction, "admin:page", 5)) {
+        await safeReply(interaction, { content: "Too many admin actions. Please wait a moment and try again.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (!hasConfiguredAdminRole(interaction.guild, interaction.member)) {
+        await safeReply(interaction, { content: "You need the configured admin role or Manage Server to configure access roles.", flags: MessageFlags.Ephemeral });
         return;
       }
       const [target, pageText] = interaction.customId.slice("vchub:admin:page:".length).split(":");
@@ -1465,8 +1702,12 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     if (interaction.isButton() && interaction.customId.startsWith("vchub:admin:clear:")) {
-      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
-        await safeReply(interaction, { content: "You need Manage Server to configure access roles.", flags: MessageFlags.Ephemeral });
+      if (!enforceRateLimit(interaction, "admin:clear", 5)) {
+        await safeReply(interaction, { content: "Too many admin actions. Please wait a moment and try again.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (!hasConfiguredAdminRole(interaction.guild, interaction.member)) {
+        await safeReply(interaction, { content: "You need the configured admin role or Manage Server to configure access roles.", flags: MessageFlags.Ephemeral });
         return;
       }
       const target = interaction.customId.slice("vchub:admin:clear:".length);
@@ -1484,8 +1725,12 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     if (interaction.isChannelSelectMenu() && interaction.customId === "vchub:admin:modlog-channel") {
-      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
-        await safeReply(interaction, { content: "You need Manage Server to configure the moderation log channel.", flags: MessageFlags.Ephemeral });
+      if (!enforceRateLimit(interaction, "admin:modlog", 5)) {
+        await safeReply(interaction, { content: "Too many admin actions. Please wait a moment and try again.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (!hasConfiguredAdminRole(interaction.guild, interaction.member)) {
+        await safeReply(interaction, { content: "You need the configured admin role or Manage Server to configure the moderation log channel.", flags: MessageFlags.Ephemeral });
         return;
       }
       const channel = interaction.guild.channels.cache.get(interaction.values[0])
@@ -1529,7 +1774,12 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     if (interaction.isButton() && interaction.customId === "vchub:admin:modlog-clear") {
-      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
+      if (!enforceRateLimit(interaction, "admin:modlog-clear", 5)) {
+        await safeReply(interaction, { content: "Too many admin actions. Please wait a moment and try again.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const isGuildOwner = interaction.guild.ownerId === interaction.user.id;
+      if (!isGuildOwner && !interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
         await safeReply(interaction, { content: "You need Manage Server to configure the moderation log channel.", flags: MessageFlags.Ephemeral });
         return;
       }
@@ -1544,6 +1794,10 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     if (interaction.isButton() && interaction.customId.startsWith("vct:nav:")) {
+      if (!enforceRateLimit(interaction, "vc-panel-navigation", 12)) {
+        await safeReply(interaction, { content: "You’re scrolling through the panel too quickly. Please slow down.", flags: MessageFlags.Ephemeral });
+        return;
+      }
       const channel = interaction.member.voice?.channel;
       const config = channel && tempChannels.get(channel.id);
       if (!channel || !config) {
@@ -1573,6 +1827,10 @@ client.on("interactionCreate", async (interaction) => {
       (interaction.isButton() && interaction.customId.startsWith("vct:setting:")) ||
       (interaction.isStringSelectMenu() && interaction.customId === "vct:control")
     ) {
+      if (!enforceRateLimit(interaction, "vc-control-action", 12)) {
+        await safeReply(interaction, { content: "Too many room actions in a short period. Please wait a moment.", flags: MessageFlags.Ephemeral });
+        return;
+      }
       const settingParts = interaction.isButton() ? interaction.customId.split(":") : [];
       const controlAction = interaction.isButton() ? settingParts[2] : interaction.values[0];
       const controlPage = interaction.isButton() ? Number.parseInt(settingParts[3], 10) || 0 : 0;
@@ -2362,6 +2620,7 @@ async function handleHubVoiceJoin(guild, member, hubChannel) {
   }
 
   recordOwnerRoomCreation(guild.id, member.id);
+  recordServerAnalytics(guild.id, "room-created");
   persistTempChannel(channel, config);
   await postControlPanel(channel, `${member}, this is your temporary voice channel. Use the menu below to manage it.`);
   await logTempChannelAction(guild, "Room created", member.id, channel, [`Hub: <#${hubChannel.id}>`]);
@@ -2390,6 +2649,7 @@ client.on("voiceStateUpdate", async (oldState, newState) => {
     const oldChannel = oldState.channel;
     if (oldChannel && oldChannel.members.size === 0) {
       tempChannels.delete(oldChannel.id);
+      recordServerAnalytics(guild.id, "room-deleted");
       await oldChannel.delete().catch(() => {});
       saveTempChannels();
       await logTempChannelAction(guild, "Room deleted", oldState.member?.id, oldChannel, ["Reason: the room became empty."]);
@@ -2414,6 +2674,7 @@ client.on("guildAuditLogEntryCreate", async (entry, guild) => {
   const logChannelId = moderationLogChannels.get(guild.id);
   const action = MODERATION_AUDIT_ACTIONS.get(entry.action);
   if (!logChannelId || !action) return;
+  recordServerAnalytics(guild.id, "moderation-event");
 
   const channel = guild.channels.cache.get(logChannelId) ?? await guild.channels.fetch(logChannelId).catch(() => null);
   if (!channel?.isTextBased()) return;

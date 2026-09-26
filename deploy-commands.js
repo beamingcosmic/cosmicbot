@@ -19,7 +19,7 @@ const { REST, Routes, SlashCommandBuilder, ChannelType } = require("discord.js")
 
 const commands = [
   new SlashCommandBuilder()
-    .setName("vchub")
+    .setName("vc")
     .setDescription("Temporary voice channel controls")
     .addSubcommand((sub) =>
       sub
@@ -34,7 +34,70 @@ const commands = [
         )
     )
     .addSubcommand((sub) => sub.setName("panel").setDescription("Open the custom VC control panel"))
+    .addSubcommand((sub) =>
+      sub
+        .setName("lock")
+        .setDescription("Lock or unlock the current temporary voice channel")
+        .addStringOption((option) =>
+          option
+            .setName("state")
+            .setDescription("Choose whether the channel is locked, unlocked, or toggled")
+            .addChoices(
+              { name: "toggle", value: "toggle" },
+              { name: "on", value: "on" },
+              { name: "off", value: "off" }
+            )
+            .setRequired(false)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("size")
+        .setDescription("Set the user limit for your temporary voice channel")
+        .addIntegerOption((option) =>
+          option
+            .setName("limit")
+            .setDescription("User limit (0 = unlimited)")
+            .setRequired(true)
+            .setMinValue(0)
+            .setMaxValue(99)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("permit")
+        .setDescription("Permit a user to join your temporary voice channel")
+        .addUserOption((option) =>
+          option
+            .setName("user")
+            .setDescription("Member to allow into the channel")
+            .setRequired(true)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("ban")
+        .setDescription("Ban a user from joining your temporary voice channel")
+        .addUserOption((option) =>
+          option
+            .setName("user")
+            .setDescription("Member to block from the channel")
+            .setRequired(true)
+        )
+    )
+    .addSubcommand((sub) => sub.setName("claim").setDescription("Claim an abandoned temporary voice channel"))
     .addSubcommand((sub) => sub.setName("admin").setDescription("Configure role access for commands and VC controls"))
+    .addSubcommand((sub) =>
+      sub
+        .setName("admin-role")
+        .setDescription("Set the role allowed to manage CosmicBot settings")
+        .addRoleOption((option) =>
+          option
+            .setName("role")
+            .setDescription("Role that can use admin and diagnostics controls")
+            .setRequired(false)
+        )
+    )
     .addSubcommand((sub) => sub.setName("diagnostics").setDescription("Check hub setup and bot permissions"))
     .toJSON(),
 ];
