@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Legal Documents</title>
+    <style>
+      :root {
+        --bg: #0f172a;
+        --panel: #111827;
+        --panel-alt: #1f2937;
+        --text: #e5e7eb;
+        --muted: #9ca3af;
+        --accent: #60a5fa;
+        --border: #374151;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: Arial, Helvetica, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        padding: 32px 16px;
+      }
+      .container {
+        max-width: 900px;
+        margin: 0 auto;
+      }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 28px;
+        box-shadow: 0 10px 25px rgba(0,0,0,0.25);
+      }
+      h1 {
+        margin-top: 0;
+        margin-bottom: 8px;
+        font-size: 2.2rem;
+      }
+      p {
+        color: var(--muted);
+        line-height: 1.7;
+      }
+      .links {
+        display: grid;
+        gap: 16px;
+        margin-top: 28px;
+      }
+      a.button {
+        display: inline-block;
+        background: var(--accent);
+        color: #08111f;
+        text-decoration: none;
+        padding: 14px 18px;
+        border-radius: 10px;
+        font-weight: 700;
+        text-align: center;
+      }
+      .small {
+        font-size: 0.9rem;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <div class="card">
+        <h1>Legal Documents</h1>
+        <p>These pages are for your Discord bot or community.</p>
+
+        <div class="links">
+          <a class="button" href="./terms.html">Read Terms of Service</a>
+          <a class="button" href="./privacy.html">Read Privacy Policy</a>
+        </div>
+
+        <p class="small">Use these URLs in Discord Developer Portal:</p>
+        <p class="small">Terms: https://yourusername.github.io/yourrepo/terms.html</p>
+        <p class="small">Privacy: https://yourusername.github.io/yourrepo/privacy.html</p>
+      </div>
+    </div>
+  </body>
+</html>
