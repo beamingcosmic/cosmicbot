@@ -6,7 +6,8 @@
   "type": "commonjs",
   "scripts": {
     "deploy": "node deploy-commands.js",
-    "start": "node index.js"
+    "start": "node index.js",
+    "start:monitor": "powershell -ExecutionPolicy Bypass -File ./scripts/restart-bot.ps1"
   },
   "dependencies": {
     "discord.js": "^14.15.3",
