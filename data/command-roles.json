@@ -1,0 +1,23 @@
+{
+  "926135796350742568": {
+    "setup": [],
+    "panel": [],
+    "control-rename": [],
+    "control-size": [],
+    "control-bitrate": [
+      "926135796468158467"
+    ],
+    "control-region": [],
+    "control-nsfw": [
+      "926135796405256198"
+    ],
+    "control-permit": [],
+    "control-ban": [],
+    "control-coowner": [
+      "926135796476571687"
+    ],
+    "control-claim": [],
+    "control-info": [],
+    "control-status": []
+  }
+}
