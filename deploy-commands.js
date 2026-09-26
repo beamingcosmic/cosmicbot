@@ -19,6 +19,9 @@ const { REST, Routes, SlashCommandBuilder, ChannelType } = require("discord.js")
 
 const commands = [
   new SlashCommandBuilder()
+    .setName("commands")
+    .setDescription("Display all CosmicBot commands and what they do"),
+  new SlashCommandBuilder()
     .setName("vc")
     .setDescription("Temporary voice channel controls")
     .addSubcommand((sub) =>
@@ -86,6 +89,8 @@ const commands = [
         )
     )
     .addSubcommand((sub) => sub.setName("claim").setDescription("Claim an abandoned temporary voice channel"))
+    .addSubcommand((sub) => sub.setName("repair").setDescription("Repair saved temporary voice channels and their permissions"))
+    .addSubcommand((sub) => sub.setName("cleanup").setDescription("Remove stale temp voice channel entries and re-sync the server"))
     .addSubcommand((sub) => sub.setName("admin").setDescription("Configure role access for commands and VC controls"))
     .addSubcommand((sub) =>
       sub
@@ -95,6 +100,12 @@ const commands = [
           option
             .setName("role")
             .setDescription("Role that can use admin and diagnostics controls")
+            .setRequired(false)
+        )
+        .addStringOption((option) =>
+          option
+            .setName("role-id")
+            .setDescription("Role ID if the role is not visible in the picker")
             .setRequired(false)
         )
     )

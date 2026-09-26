@@ -60,6 +60,8 @@ const ownerProfiles = new Map();
 const pendingOwnerProfileLoads = new Map();
 const ownerProfilePanelContexts = new Map();
 const roomCreationLocks = new Set();
+const roomCreationCooldownNotices = new Map();
+const recentHubJoins = new Map();
 const serverAnalytics = new Map();
 const ROOM_CREATION_COOLDOWN_MS = 30 * 1000;
 const MAX_OWNER_PROFILES = 25;
@@ -749,7 +751,7 @@ function commandAccessPanel(guild, target, notice = "", page = 0) {
     .setCustomId(`vchub:admin:roles:${target}:${currentPage}`)
     .setPlaceholder(`Choose allowed roles (${currentPage + 1}/${pageCount})...`)
     .setMinValues(0)
-    .setMaxValues(Math.max(1, roles.length));
+    .setMaxValues(Math.min(25, Math.max(1, roles.length)));
   if (roles.length) {
     roleMenu.addOptions(roles.map((role) => ({
       label: role.name.slice(0, 100),
@@ -797,13 +799,10 @@ function commandAccessPanel(guild, target, notice = "", page = 0) {
     content: [
       ...(notice ? [notice] : []),
       "## CosmicBot admin",
-      `**Role access for ${targetInfo?.label ?? "this feature"}**`,
-      `Selected roles: ${roleSummary}`,
-      `${targetDescription} ${roleRange} Use the role dropdown pages to reach every server role. Setup still requires Manage Channels.`,
-      `**Moderation log channel:** ${moderationChannelSummary}`,
-      "Select a text channel below; the bot needs View Audit Log, View Channel, and Send Messages.",
-      "",
-      buildServerAnalyticsSummary(guild),
+      `**${targetInfo?.label ?? "this feature"}**`,
+      `Roles: ${roleSummary}`,
+      `${targetDescription} ${roleRange}`,
+      `Log: ${moderationChannelSummary}`,
     ].join("\n"),
     allowedMentions: { parse: [] },
     components: [
@@ -820,7 +819,11 @@ function commandAccessPanel(guild, target, notice = "", page = 0) {
           .setCustomId("vchub:admin:modlog-clear")
           .setLabel("Clear log channel")
           .setStyle(ButtonStyle.Secondary)
-          .setDisabled(!moderationChannelId)
+          .setDisabled(!moderationChannelId),
+        new ButtonBuilder()
+          .setCustomId("vchub:admin:repair")
+          .setLabel("Repair saved temp VCs")
+          .setStyle(ButtonStyle.Primary)
       ),
     ],
   };
@@ -1146,17 +1149,72 @@ async function reapplySavedTempChannelBans() {
   }
 }
 
-async function restoreSavedTempChannelPermissions() {
-  for (const [channelId, config] of tempChannels) {
-    const channel = await client.channels.fetch(channelId).catch(() => null);
-    if (!channel || channel.type !== ChannelType.GuildVoice) continue;
+async function repairSavedTempChannels(guild = null) {
+  let repaired = 0;
+  let rebaned = 0;
+  let orphaned = 0;
+
+  for (const [channelId, config] of [...tempChannels]) {
+    const channel = guild
+      ? await guild.channels.fetch(channelId).catch(() => null)
+      : await client.channels.fetch(channelId).catch(() => null);
+
+    if (!channel || channel.type !== ChannelType.GuildVoice) {
+      tempChannels.delete(channelId);
+      orphaned += 1;
+      continue;
+    }
+
+    if (guild && channel.guildId !== guild.id) continue;
+
     await syncChannelPermissions(channel, config);
     if (config.status) {
       await client.rest.put(Routes.channelVoiceStatus(channel.id), {
         body: { status: config.status },
       }).catch(() => {});
     }
+
+    if (config.banned.size > 0) {
+      for (const userId of config.banned) {
+        await reapplyTempChannelBan(channel, userId);
+      }
+      rebaned += config.banned.size;
+    }
+
+    repaired += 1;
   }
+
+  saveTempChannels();
+  return { repaired, rebaned, orphaned };
+}
+
+async function cleanupTempChannelsForGuild(guild = null) {
+  let removed = 0;
+
+  for (const [channelId, config] of [...tempChannels]) {
+    const channel = guild
+      ? await guild.channels.fetch(channelId).catch(() => null)
+      : await client.channels.fetch(channelId).catch(() => null);
+
+    if (!channel || channel.type !== ChannelType.GuildVoice) {
+      tempChannels.delete(channelId);
+      removed += 1;
+      continue;
+    }
+
+    if (guild && channel.guildId !== guild.id) continue;
+
+    const ownerStillHere = Boolean(config.ownerId && channel.members.has(config.ownerId));
+    if (channel.members.size === 0 && !ownerStillHere) {
+      tempChannels.delete(channelId);
+      await logTempChannelAction(channel.guild, "Room deleted", null, channel, ["Reason: admin cleanup of stale empty room."]);
+      await channel.delete().catch(() => {});
+      removed += 1;
+    }
+  }
+
+  saveTempChannels();
+  return removed;
 }
 
 async function seedOwnerProfilesFromActiveChannels() {
@@ -1394,8 +1452,8 @@ client.once("clientReady", async () => {
   await seedOwnerProfilesFromActiveChannels();
   await cleanupStaleTempChannels();
   console.log("Checked for and cleaned up any stale temp channels from before startup.");
-  await restoreSavedTempChannelPermissions();
-  await reapplySavedTempChannelBans();
+  const repairSummary = await repairSavedTempChannels();
+  console.log(`Restored temp VC state: ${repairSummary.repaired} repaired, ${repairSummary.rebaned} bans re-applied, ${repairSummary.orphaned} orphaned entries removed.`);
   setInterval(cleanupStaleTempChannels, 5 * 60 * 1000);
 });
 
@@ -1443,6 +1501,32 @@ client.on("guildMemberAdd", async (member) => {
 
 client.on("interactionCreate", async (interaction) => {
   try {
+    if (interaction.isChatInputCommand() && interaction.commandName === "commands") {
+      const commandList = [
+        "## CosmicBot commands",
+        "**/commands** — Show every command and what it does.",
+        "**/vc setup** — Set the hub channel members join to create temporary VCs.",
+        "**/vc panel** — Post the current VC control panel in your temp channel.",
+        "**/vc lock** — Lock or unlock the current temporary VC.",
+        "**/vc size** — Set the user limit for the current temporary VC.",
+        "**/vc permit** — Allow a specific member to join your temporary VC.",
+        "**/vc ban** — Block a member from joining your temporary VC.",
+        "**/vc claim** — Claim an abandoned temporary VC.",
+        "**/vc admin** — Open the admin role and access panel.",
+        "**/vc admin-role** — Set the server role that can manage bot settings.",
+        "**/vc repair** — Repair saved temp-VC permissions and bans after a restart.",
+        "**/vc cleanup** — Remove stale temporary VC entries and invalid rooms.",
+        "**/vc diagnostics** — Check hub permissions and bot setup health.",
+        "",
+        "Use /commands anytime to see the available commands and their purpose.",
+      ].join("\n");
+      await safeReply(interaction, {
+        content: commandList,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
     if (interaction.isChatInputCommand() && interaction.commandName === "vc") {
       const sub = interaction.options.getSubcommand();
       if (!enforceRateLimit(interaction, `command:${sub}`, 6)) {
@@ -1461,7 +1545,16 @@ client.on("interactionCreate", async (interaction) => {
         }
 
         const role = interaction.options.getRole("role");
-        if (!role) {
+        const roleIdText = interaction.options.getString("role-id");
+        let resolvedRole = role;
+
+        if (!resolvedRole && roleIdText) {
+          const parsedRoleId = roleIdText.trim();
+          resolvedRole = interaction.guild.roles.cache.get(parsedRoleId)
+            ?? await interaction.guild.roles.fetch(parsedRoleId).catch(() => null);
+        }
+
+        if (!resolvedRole) {
           const saved = setConfiguredAccessRoles(interaction.guild.id, ADMIN_ROLE_KEY, []);
           await safeReply(interaction, {
             content: saved ? "The admin role has been cleared. Server admin permission will be required again." : "Could not clear the admin role from disk.",
@@ -1470,9 +1563,9 @@ client.on("interactionCreate", async (interaction) => {
           return;
         }
 
-        const saved = setConfiguredAccessRoles(interaction.guild.id, ADMIN_ROLE_KEY, [role.id]);
+        const saved = setConfiguredAccessRoles(interaction.guild.id, ADMIN_ROLE_KEY, [resolvedRole.id]);
         await safeReply(interaction, {
-          content: saved ? `The admin role is now set to ${role}. Members with this role can manage CosmicBot settings.` : "Could not save the admin role to disk.",
+          content: saved ? `The admin role is now set to ${resolvedRole}. Members with this role can manage CosmicBot settings.` : "Could not save the admin role to disk.",
           flags: MessageFlags.Ephemeral,
           allowedMentions: { parse: [] },
         });
@@ -1497,6 +1590,42 @@ client.on("interactionCreate", async (interaction) => {
           content: await buildSetupDiagnostics(interaction.guild),
           flags: MessageFlags.Ephemeral,
           allowedMentions: { parse: [] },
+        });
+        return;
+      }
+
+      if (sub === "repair") {
+        if (!hasConfiguredAdminRole(interaction.guild, interaction.member)) {
+          await safeReply(interaction, { content: "You need the configured admin role or Manage Server to repair saved temp VC state.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const result = await repairSavedTempChannels(interaction.guild);
+        await safeReply(interaction, {
+          content: [
+            "Saved temp VC state repaired.",
+            `Recovered rooms: ${result.repaired}`,
+            `Reapplied bans: ${result.rebaned}`,
+            `Removed invalid entries: ${result.orphaned}`,
+            "Permissions and bans were refreshed for existing temp channels.",
+          ].join("\n"),
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      if (sub === "cleanup") {
+        if (!hasConfiguredAdminRole(interaction.guild, interaction.member)) {
+          await safeReply(interaction, { content: "You need the configured admin role or Manage Server to clean up stale temp VCs.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+
+        const removed = await cleanupTempChannelsForGuild(interaction.guild);
+        await safeReply(interaction, {
+          content: removed > 0
+            ? `Stale temp VC entries were cleaned up: ${removed} removed.`
+            : "No stale temp VC entries needed cleanup.",
+          flags: MessageFlags.Ephemeral,
         });
         return;
       }
@@ -1720,6 +1849,30 @@ client.on("interactionCreate", async (interaction) => {
         interaction.guild,
         target,
         saved ? "Role requirement cleared." : "Could not save the change to disk; it may not survive a restart."
+      ));
+      return;
+    }
+
+    if (interaction.isButton() && interaction.customId === "vchub:admin:repair") {
+      if (!enforceRateLimit(interaction, "admin:repair", 5)) {
+        await safeReply(interaction, { content: "Too many admin actions. Please wait a moment and try again.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (!hasConfiguredAdminRole(interaction.guild, interaction.member)) {
+        await safeReply(interaction, { content: "You need the configured admin role or Manage Server to repair temporary voice channels.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      const result = await repairSavedTempChannels(interaction.guild);
+      await interaction.update(commandAccessPanel(
+        interaction.guild,
+        "setup",
+        [
+          "Saved temp VC state repaired.",
+          `Recovered rooms: ${result.repaired}`,
+          `Reapplied bans: ${result.rebaned}`,
+          `Removed invalid entries: ${result.orphaned}`,
+        ].join("\n")
       ));
       return;
     }
@@ -2541,13 +2694,26 @@ async function handleHubVoiceJoin(guild, member, hubChannel) {
   const profileSet = getOwnerProfileSet(guild.id, member.id);
   const cooldownRemaining = ROOM_CREATION_COOLDOWN_MS - (Date.now() - profileSet.lastCreatedAt);
   if (cooldownRemaining > 0) {
+    const cooldownKey = `${guild.id}:${member.id}`;
+    const now = Date.now();
+    const lastNoticeAt = roomCreationCooldownNotices.get(cooldownKey) ?? 0;
     const seconds = Math.ceil(cooldownRemaining / 1000);
-    await hubChannel.send({
-      content: `${member}, wait ${seconds} second${seconds === 1 ? "" : "s"} before creating another temporary room.`,
-      allowedMentions: { users: [member.id] },
-    }).catch(() => {});
+    if (now - lastNoticeAt >= 5000) {
+      roomCreationCooldownNotices.set(cooldownKey, now);
+      await hubChannel.send({
+        content: `${member}, wait ${seconds} second${seconds === 1 ? "" : "s"} before creating another temporary room.`,
+        allowedMentions: { users: [member.id] },
+      }).catch(() => {});
+    }
     return null;
   }
+  roomCreationCooldownNotices.delete(`${guild.id}:${member.id}`);
+  const joinKey = `${guild.id}:${member.id}`;
+  const lastJoinAttempt = recentHubJoins.get(joinKey) ?? 0;
+  if (Date.now() - lastJoinAttempt < 4000) {
+    return null;
+  }
+  recentHubJoins.set(joinKey, Date.now());
 
   const config = buildTempConfigFromOwnerProfile(guild.id, member.id);
   config.coOwners.delete(member.id);
@@ -2632,9 +2798,15 @@ client.on("voiceStateUpdate", async (oldState, newState) => {
   const hubId = hubChannels.get(guild.id);
   let reusedRoomId = null;
 
+  if (newState.channelId === oldState.channelId) return;
+
   if (hubId && newState.channelId === hubId && oldState.channelId !== hubId) {
     const member = newState.member;
     if (!member) return;
+    const joinKey = `${guild.id}:${member.id}`;
+    const now = Date.now();
+    const lastAttemptAt = recentHubJoins.get(joinKey) ?? 0;
+    if (now - lastAttemptAt < 4000) return;
     const lockKey = `${guild.id}:${member.id}`;
     if (roomCreationLocks.has(lockKey)) return;
     roomCreationLocks.add(lockKey);
